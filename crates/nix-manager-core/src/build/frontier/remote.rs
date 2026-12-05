@@ -69,15 +69,7 @@ impl Native {
         let mut preflight = self.build_args(true, false);
         preflight.extend(["--option".into(), "substitute".into(), "false".into()]);
         preflight.push(node.output.installable()?);
-        let result = self.command(&preflight)?;
-        ensure!(
-            result.status.success(),
-            "remote preflight failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let builds = parse_build_plan(
-            &String::from_utf8(result.stderr).context("non-UTF8 remote preflight")?,
-        )?;
+        let builds = self.dry_run(&preflight, "remote preflight failed")?;
         ensure_exact_build(&node.output.derivation, &builds)?;
         if self.valid(&node.path)? {
             return Ok(true);
@@ -98,13 +90,7 @@ impl Native {
             "false".into(),
         ]);
         args.push(node.output.installable()?);
-        let result = self.command_cancellable(&args, cancel)?;
-        ensure!(
-            result.status.success(),
-            "remote realization failed ({}): {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        );
+        self.command_cancellable(&args, cancel, "remote realization failed")?;
         ensure!(
             self.valid(&node.path)?,
             "remote realization returned without requested output {}",
