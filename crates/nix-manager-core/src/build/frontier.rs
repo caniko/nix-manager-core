@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output as ProcessOutput, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod execution;
@@ -76,13 +76,26 @@ fn default_query_timeout() -> u64 {
     60
 }
 
-impl Native {
-    fn command(&self, arguments: &[String]) -> Result<ProcessOutput> {
-        self.timed_command(arguments, self.query_timeout_seconds)?
-            .output()
-            .context("run bounded Nix backend command")
+fn derivation_batch_len(pending: &VecDeque<String>) -> usize {
+    const MAX_COUNT: usize = 128;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    const UNKNOWN_BYTES: u64 = 32 * 1024;
+    let mut remaining = MAX_BYTES;
+    for (index, path) in pending.iter().take(MAX_COUNT).enumerate() {
+        let bytes = fs::metadata(path).map_or(UNKNOWN_BYTES, |metadata| metadata.len());
+        if index != 0 && bytes > remaining {
+            return index;
+        }
+        // A derivation at or above the budget still gets its own query.
+        remaining = remaining.saturating_sub(bytes);
+        if remaining == 0 {
+            return index + 1;
+        }
     }
+    pending.len().min(MAX_COUNT)
+}
 
+impl Native {
     fn timed_command(&self, arguments: &[String], seconds: u64) -> Result<Command> {
         ensure!(
             self.nix.is_absolute() && self.timeout.is_absolute(),
@@ -122,7 +135,6 @@ impl Native {
         let mut show = ["derivation", "show", "--no-allow-import-from-derivation"]
             .map(String::from)
             .to_vec();
-        const BATCH_SIZE: usize = 128;
         while !pending.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(
@@ -131,10 +143,11 @@ impl Native {
             );
             let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
             show.truncate(3);
-            show.extend(pending.drain(..pending.len().min(BATCH_SIZE)));
+            let count = derivation_batch_len(&pending);
+            show.extend(pending.drain(..count));
             let mut command = self.timed_command(&show, seconds)?;
             command.stdout(Stdio::piped());
-            let mut worker = execution::Worker::spawn(&mut command, false)?;
+            let mut worker = execution::Worker::spawn(&mut command, execution::Stderr::Tail)?;
             let mut stdout = BufReader::new(worker.stdout()?);
             let mut inputs = BTreeSet::new();
             let batch = std::thread::scope(|scope| {
@@ -208,19 +221,16 @@ impl Native {
                 return Err(error).with_context(|| format!("inspect output entry {path}"));
             }
         }
-        let result = self.command(&[
-            "path-info".into(),
-            "--no-allow-import-from-derivation".into(),
-            path.into(),
-        ])?;
-        if result.status.success() {
-            return Ok(true);
-        }
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        if stderr.contains(&format!("path '{path}' is not valid")) {
-            return Ok(false);
-        }
-        bail!("existing output has no valid store evidence: {stderr}")
+        let mut command = self.timed_command(
+            &[
+                "path-info".into(),
+                "--no-allow-import-from-derivation".into(),
+                path.into(),
+            ],
+            self.query_timeout_seconds,
+        )?;
+        command.stdout(Stdio::null());
+        execution::Worker::valid_path(&mut command, path)
     }
 
     pub fn realise(&self, node: &Node) -> Result<()> {
@@ -228,7 +238,7 @@ impl Native {
         args.push(node.output.installable()?);
         let mut command = self.timed_command(&args, self.timeout_seconds)?;
         command.stdout(Stdio::null());
-        execution::Worker::spawn(&mut command, false)?.finish(
+        execution::Worker::spawn(&mut command, execution::Stderr::Tail)?.finish(
             None,
             None,
             "Nix realization failed",
@@ -605,6 +615,55 @@ mod tests {
     }
 
     #[test]
+    fn path_info_distinguishes_noisy_cache_miss_from_query_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let timeout = temp.path().join("timeout");
+        let nix = temp.path().join("nix");
+        fs::write(&timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n").unwrap();
+        fs::write(
+            &nix,
+            "#!/bin/sh\n\
+             test -c /dev/stdout || exit 99\n\
+             case \"$3\" in\n\
+               */unregistered) printf \"error: path '%s' is not valid\\n\" \"$3\" >&2 ;;\n\
+               *) printf 'old diagnostic\\n' >&2 ;;\n\
+             esac\n\
+             printf '%070000d\\nlast diagnostic\\n' 0 >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        for path in [&timeout, &nix] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let native = Native {
+            nix,
+            timeout,
+            timeout_seconds: 10,
+            query_timeout_seconds: 2,
+            system: "x86_64-linux".into(),
+            gc_roots: temp.path().join("roots"),
+            substitutes: true,
+        };
+        // Exercise the query used by valid() without writing to /nix/store.
+        let missing = temp.path().join("unregistered");
+        fs::write(&missing, "").unwrap();
+        assert!(!native.valid_entry(missing.to_str().unwrap()).unwrap());
+
+        let broken = temp.path().join("broken");
+        fs::write(&broken, "").unwrap();
+        let error = native
+            .valid_entry(broken.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        let tail = error.split_once("[earlier stderr truncated]\n").unwrap().1;
+        assert_eq!(tail.len(), 64 * 1024);
+        assert!(tail.ends_with("last diagnostic\n"));
+        assert!(!error.contains("old diagnostic"));
+    }
+
+    #[test]
     fn dangling_output_requires_authoritative_store_evidence() {
         use std::os::unix::fs::PermissionsExt;
         let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -745,6 +804,26 @@ mod tests {
             fs::read_to_string(log).unwrap(),
             "2 build --dry-run\n2 derivation show\n900 build\n"
         );
+    }
+
+    #[test]
+    fn derivation_batches_split_by_bytes_and_admit_oversized_singletons() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pending = VecDeque::new();
+        for (index, bytes) in [3 << 20, 3 << 20, 5 << 20, 1, 1, 4 << 20, 1]
+            .into_iter()
+            .enumerate()
+        {
+            let path = temp.path().join(format!("{index}.drv"));
+            fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+            pending.push_back(path.into_os_string().into_string().unwrap());
+        }
+        for expected in [1, 1, 1, 2, 1, 1] {
+            let count = derivation_batch_len(&pending);
+            assert_eq!(count, expected);
+            pending.drain(..count);
+        }
+        assert!(pending.is_empty());
     }
 
     #[test]

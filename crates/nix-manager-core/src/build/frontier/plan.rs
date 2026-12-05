@@ -8,7 +8,7 @@ impl Native {
     pub(super) fn dry_run(&self, args: &[String], failure: &str) -> Result<BTreeSet<String>> {
         let mut command = self.timed_command(args, self.query_timeout_seconds)?;
         command.stdout(Stdio::null());
-        execution::Worker::spawn(&mut command, true)?.finish(None, None, failure)
+        execution::Worker::spawn(&mut command, execution::Stderr::Plan)?.finish(None, None, failure)
     }
 }
 

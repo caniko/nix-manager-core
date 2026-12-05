@@ -10,6 +10,12 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub(super) enum Stderr {
+    Tail,
+    Plan,
+    Match(String),
+}
+
 pub(super) struct Worker {
     child: Child,
     reaped: bool,
@@ -18,7 +24,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn spawn(command: &mut Command, parse_plan: bool) -> Result<Self> {
+    pub(super) fn spawn(command: &mut Command, stderr: Stderr) -> Result<Self> {
         let child = command
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
@@ -39,16 +45,21 @@ impl Worker {
                 bytes: VecDeque::new(),
                 truncated: false,
             };
-            let builds = if parse_plan {
-                plan::parse(BufReader::new(&mut reader))
-            } else {
-                Ok(BTreeSet::new())
+            let mut matched = false;
+            let builds = match stderr {
+                Stderr::Tail => Ok(BTreeSet::new()),
+                Stderr::Plan => plan::parse(BufReader::new(&mut reader)),
+                Stderr::Match(needle) => {
+                    matched = contains(&mut reader, needle.as_bytes())?;
+                    Ok(BTreeSet::new())
+                }
             };
             // A malformed plan must not stop the drain or hide a command failure.
             io::copy(&mut reader, &mut io::sink())?;
             Ok(Capture {
                 bytes: reader.bytes,
                 truncated: reader.truncated,
+                matched,
                 builds,
             })
         })?);
@@ -60,29 +71,43 @@ impl Worker {
         Pipe::new(pipe, Arc::clone(&self.stopped))
     }
 
+    pub(super) fn valid_path(command: &mut Command, path: &str) -> Result<bool> {
+        let worker = Self::spawn(
+            command,
+            Stderr::Match(format!("path '{path}' is not valid")),
+        )?;
+        let (status, capture) = worker.complete(None, None)?;
+        if status.success() {
+            return Ok(true);
+        }
+        if capture.matched {
+            return Ok(false);
+        }
+        capture.fail(status, "existing output has no valid store evidence")
+    }
+
     pub(super) fn finish(
-        mut self,
+        self,
         cancel: Option<&AtomicBool>,
         deadline: Option<Instant>,
         failure: &str,
     ) -> Result<BTreeSet<String>> {
+        let (status, capture) = self.complete(cancel, deadline)?;
+        if !status.success() {
+            return capture.fail(status, failure);
+        }
+        capture.builds
+    }
+
+    fn complete(
+        mut self,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<(ExitStatus, Capture)> {
         let result = self.wait(cancel, deadline);
         self.stopped.store(true, Ordering::Release);
         let capture = self.stderr.take().expect("started stderr reader").join();
-        let status = result?;
-        let Capture {
-            mut bytes,
-            truncated,
-            builds,
-        } = capture.expect("stderr reader panicked")?;
-        if !status.success() {
-            let marker = if truncated { TRUNCATED } else { "" };
-            bail!(
-                "{failure} ({status}): {marker}{}",
-                String::from_utf8_lossy(bytes.make_contiguous())
-            );
-        }
-        builds
+        Ok((result?, capture.expect("stderr reader panicked")?))
     }
 
     fn wait(
@@ -260,7 +285,7 @@ impl Native {
             "Nix worker cancelled before execution"
         );
         command.stdout(Stdio::null());
-        Worker::spawn(&mut command, false)?.finish(Some(cancel), None, failure)?;
+        Worker::spawn(&mut command, Stderr::Tail)?.finish(Some(cancel), None, failure)?;
         Ok(())
     }
 }
@@ -271,7 +296,39 @@ const TRUNCATED: &str = "[earlier stderr truncated]\n";
 struct Capture {
     bytes: VecDeque<u8>,
     truncated: bool,
+    matched: bool,
     builds: Result<BTreeSet<String>>,
+}
+
+impl Capture {
+    fn fail<T>(mut self, status: ExitStatus, failure: &str) -> Result<T> {
+        let marker = if self.truncated { TRUNCATED } else { "" };
+        bail!(
+            "{failure} ({status}): {marker}{}",
+            String::from_utf8_lossy(self.bytes.make_contiguous())
+        )
+    }
+}
+
+fn contains(mut reader: impl Read, needle: &[u8]) -> io::Result<bool> {
+    let mut bytes = vec![0; 8192 + needle.len() - 1];
+    let mut carry = 0;
+    loop {
+        let count = reader.read(&mut bytes[carry..])?;
+        if count == 0 {
+            return Ok(false);
+        }
+        let end = carry + count;
+        if bytes[..end]
+            .windows(needle.len())
+            .any(|window| window == needle)
+        {
+            return Ok(true);
+        }
+        // Keep only the suffix that could start a match on the next read.
+        carry = end.min(needle.len() - 1);
+        bytes.copy_within(end - carry..end, 0);
+    }
 }
 
 struct TailReader<R> {
