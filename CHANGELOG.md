@@ -9,6 +9,8 @@
   Planning, realization, and output verification retain only the last 64 KiB
   of stderr. An unregistered output still counts as a cache miss if Nix emits
   more diagnostics after reporting it.
+- Updated `url` and the `age` dependency chain to fix RUSTSEC-2026-0592 and
+  RUSTSEC-2026-0620 without audit exceptions.
 
 ## [0.4.9] - 2026-11-19
 
