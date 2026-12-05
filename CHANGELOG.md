@@ -4,9 +4,11 @@
 
 ### Fixed
 
-- Native Nix build planning queries derivations in batches instead of asking Nix
-  for the whole closure at once. Planning and local and remote realization errors
-  retain only the last 64 KiB of stderr without writing a temporary log.
+- Native Nix build planning limits each derivation query to 128 paths and an
+  estimated 4 MiB of derivation files. A larger derivation is queried alone.
+  Planning, realization, and output verification retain only the last 64 KiB
+  of stderr. An unregistered output still counts as a cache miss if Nix emits
+  more diagnostics after reporting it.
 
 ## [0.4.9] - 2026-11-19
 
