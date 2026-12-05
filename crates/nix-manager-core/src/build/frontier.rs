@@ -9,12 +9,13 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::{self, BufReader};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output as ProcessOutput, Stdio};
+use std::time::{Duration, Instant};
 
 mod execution;
 mod graph;
@@ -62,7 +63,7 @@ pub struct Native {
     pub nix: PathBuf,
     pub timeout: PathBuf,
     pub timeout_seconds: u64,
-    /// Store queries and each planning command have a shorter bounded budget.
+    /// Store queries, dry-run, and the complete derivation walk each have a shorter budget.
     #[serde(default = "default_query_timeout")]
     pub query_timeout_seconds: u64,
     pub system: String,
@@ -106,37 +107,57 @@ impl Native {
     pub fn plan(&self, roots: &[Output]) -> Result<Vec<Node>> {
         ensure!(!roots.is_empty(), "empty native root set");
         let mut dry_run = self.build_args(true, false);
-        let mut show = [
-            "derivation",
-            "show",
-            "--no-allow-import-from-derivation",
-            "--recursive",
-        ]
-        .map(String::from)
-        .to_vec();
+        let mut seen = BTreeSet::new();
+        let mut pending = VecDeque::new();
         for root in roots {
             dry_run.push(root.installable()?);
-            show.push(root.derivation.clone());
+            let derivation = store_path(&root.derivation)?;
+            if seen.insert(derivation.clone()) {
+                pending.push_back(derivation);
+            }
         }
         let builds = self.dry_run(&dry_run, "Nix build planning failed")?;
-        let stderr = tempfile::tempfile()?;
-        let mut child = self
-            .timed_command(&show, self.query_timeout_seconds)?
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(stderr.try_clone()?)
-            .spawn()
-            .context("start Nix derivation query")?;
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let graph = graph::parse(&mut stdout, &builds, &self.system);
-        if graph.is_err() {
-            // Let timeout finish supervising the command even if parsing stopped
-            // early. In particular, keep the real exit status and stderr.
-            let _ = io::copy(&mut stdout, &mut io::sink());
+        let deadline = Instant::now() + Duration::from_secs(self.query_timeout_seconds);
+        let mut graph = Vec::new();
+        let mut show = ["derivation", "show", "--no-allow-import-from-derivation"]
+            .map(String::from)
+            .to_vec();
+        const BATCH_SIZE: usize = 128;
+        while !pending.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "Nix derivation query deadline exceeded"
+            );
+            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+            show.truncate(3);
+            show.extend(pending.drain(..pending.len().min(BATCH_SIZE)));
+            let mut command = self.timed_command(&show, seconds)?;
+            command.stdout(Stdio::piped());
+            let mut worker = execution::Worker::spawn(&mut command, false)?;
+            let mut stdout = BufReader::new(worker.stdout()?);
+            let mut inputs = BTreeSet::new();
+            let batch = std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let batch =
+                        graph::parse_nodes(&mut stdout, &builds, &self.system, Some(&mut inputs));
+                    if batch.is_err() {
+                        // Preserve the command's status and stderr after a parse error.
+                        let _ = io::copy(&mut stdout, &mut io::sink());
+                    }
+                    batch
+                });
+                worker.finish(None, Some(deadline), "Nix backend failed")?;
+                reader.join().expect("derivation reader panicked")
+            })?;
+            graph.extend(batch);
+            for input in inputs {
+                if seen.insert(input.clone()) {
+                    pending.push_back(input);
+                }
+            }
         }
-        let status = child.wait().context("wait for Nix derivation query")?;
-        execution::check_status(status, &stderr, "Nix backend failed")?;
-        let graph = graph?;
+        let graph = graph::validate(graph)?;
         for root in roots {
             ensure!(
                 graph.iter().any(|node| &node.output == root),
@@ -205,15 +226,13 @@ impl Native {
     pub fn realise(&self, node: &Node) -> Result<()> {
         let mut args = self.build_args(false, node.restore_only);
         args.push(node.output.installable()?);
-        let stderr = tempfile::tempfile()?;
-        let status = self
-            .timed_command(&args, self.timeout_seconds)?
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr.try_clone()?)
-            .status()
-            .context("run bounded Nix backend command")?;
-        execution::check_status(status, &stderr, "Nix realization failed")?;
+        let mut command = self.timed_command(&args, self.timeout_seconds)?;
+        command.stdout(Stdio::null());
+        execution::Worker::spawn(&mut command, false)?.finish(
+            None,
+            None,
+            "Nix realization failed",
+        )?;
         ensure!(
             self.valid(&node.path)?,
             "Nix returned without the requested output {}",
@@ -265,7 +284,7 @@ pub fn retain_paths(directory: &Path, paths: &BTreeSet<String>) -> Result<()> {
 /// Nix's successful C-locale dry-run list. Only standalone, validated store paths
 /// in the build section count. A warning mentioning a derivation cannot enroll it.
 pub fn parse_build_plan(raw: &str) -> Result<BTreeSet<String>> {
-    plan::parse(raw.as_bytes(), "non-UTF8 build plan")
+    plan::parse(raw.as_bytes())
 }
 
 fn store_path(raw: &str) -> Result<String> {
@@ -696,13 +715,13 @@ mod tests {
         fs::write(
             &timeout,
             format!(
-                "#!{}\nprintf '%s\\n' \"$3\" >> '{}'\nshift 3\nexec \"$@\"\n",
+                "#!{}\ncommand=$5\nif [ \"$5\" = derivation ]; then command=\"$5 $6\"; fi\nfor arg do if [ \"$arg\" = --dry-run ]; then command='build --dry-run'; fi; done\nprintf '%s %s\\n' \"$3\" \"$command\" >> '{}'\nshift 3\nexec \"$@\"\n",
                 shell.display(),
                 log.display()
             ),
         )
         .unwrap();
-        fs::write(&nix, format!("#!{}\nif [ \"$1\" = derivation ]; then cat '{}'; exit; fi\nfor arg do if [ \"$arg\" = --dry-run ]; then printf 'this derivation will be built:\\n  {}\\n' >&2; exit; fi; done\nexit 7\n", shell.display(), raw.display(), drv)).unwrap();
+        fs::write(&nix, format!("#!{}\nif [ \"$1\" = derivation ]; then\n  [ \"$#\" = 4 ] && [ \"$3\" = --no-allow-import-from-derivation ] && [ \"$4\" = '{}' ] || exit 99\n  cat '{}'; exit\nfi\nfor arg do if [ \"$arg\" = --dry-run ]; then printf 'this derivation will be built:\\n  {}\\n' >&2; exit; fi; done\nexit 7\n", shell.display(), drv, raw.display(), drv)).unwrap();
         for path in [&timeout, &nix] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -722,6 +741,110 @@ mod tests {
             }])
             .unwrap();
         assert!(native.realise(&graph[0]).is_err());
-        assert_eq!(fs::read_to_string(log).unwrap(), "2\n2\n900\n");
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "2 build --dry-run\n2 derivation show\n900 build\n"
+        );
+    }
+
+    #[test]
+    fn planning_walks_bounded_batches_and_deduplicates_shared_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let nix = temp.path().join("nix");
+        let timeout = temp.path().join("timeout");
+        let log = temp.path().join("batches");
+        let slow = temp.path().join("slow");
+        let root = path("root.drv");
+        let leaf = path("shared.drv");
+        let write_drv = |drv: &str, inputs| {
+            let basename = drv.rsplit('/').next().unwrap();
+            fs::write(
+                temp.path().join(basename),
+                format!(
+                    "{}\n",
+                    json!({
+                        "system": "builtin",
+                        "outputs": {"out": {"path": drv.trim_end_matches(".drv")}},
+                        "inputDrvs": inputs,
+                    })
+                ),
+            )
+            .unwrap();
+        };
+        let mut inputs = serde_json::Map::new();
+        for i in 0..130 {
+            let drv = path(&format!("dep-{i:03}.drv"));
+            write_drv(&drv, json!({ &leaf: ["out"] }));
+            inputs.insert(drv, json!(["out"]));
+        }
+        write_drv(&root, json!(inputs));
+        write_drv(&leaf, json!({}));
+        fs::write(&timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n").unwrap();
+        fs::write(
+            &nix,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = build ]; then printf 'this derivation will be built:\\n  {root}\\n' >&2; exit; fi\n\
+                 [ \"$1 $2 $3\" = 'derivation show --no-allow-import-from-derivation' ] || exit 99\n\
+                 shift 3\n\
+                 [ \"$#\" -le 128 ] || exit 99\n\
+                 printf '%s\\n' \"$#\" >> '{log}'\n\
+                 if [ -f '{slow}' ]; then sleep 0.65; fi\n\
+                 printf '{{'\n\
+                 sep=''\n\
+                 for drv do\n\
+                   IFS= read -r definition < '{fixtures}'/\"${{drv##*/}}\" || exit 99\n\
+                   printf '%s\"%s\":%s' \"$sep\" \"$drv\" \"$definition\"\n\
+                   sep=,\n\
+                 done\n\
+                 printf '}}'\n",
+                log = log.display(),
+                slow = slow.display(),
+                fixtures = temp.path().display(),
+            ),
+        )
+        .unwrap();
+        for path in [&nix, &timeout] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let native = Native {
+            nix,
+            timeout,
+            timeout_seconds: 900,
+            query_timeout_seconds: 5,
+            system: "x86_64-linux".into(),
+            gc_roots: temp.path().join("roots"),
+            substitutes: true,
+        };
+        let roots = [Output {
+            derivation: root,
+            name: "out".into(),
+        }];
+        let graph = native.plan(&roots).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "1\n128\n3\n");
+        assert_eq!(graph.len(), 132);
+        let root = graph.iter().find(|node| node.output == roots[0]).unwrap();
+        assert_eq!(root.dependencies.len(), 130);
+        assert!(!root.restore_only);
+        let leaf = Output {
+            derivation: leaf,
+            name: "out".into(),
+        };
+        assert!(graph
+            .iter()
+            .filter(|node| root.dependencies.contains(&node.output))
+            .all(|node| node.restore_only && node.dependencies.contains(&leaf)));
+
+        fs::write(&log, "").unwrap();
+        fs::write(slow, "").unwrap();
+        let native = Native {
+            query_timeout_seconds: 1,
+            ..native
+        };
+        let error = native.plan(&roots).unwrap_err();
+        assert_eq!(error.to_string(), "Nix derivation query deadline exceeded");
+        assert_eq!(fs::read_to_string(log).unwrap(), "1\n128\n");
     }
 }

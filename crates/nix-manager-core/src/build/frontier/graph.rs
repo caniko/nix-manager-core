@@ -118,6 +118,7 @@ struct Graph<'a> {
     builds: &'a BTreeSet<String>,
     system: &'a str,
     graph: Vec<Node>,
+    inputs: Option<&'a mut BTreeSet<String>>,
 }
 
 impl Graph<'_> {
@@ -130,13 +131,21 @@ impl Graph<'_> {
             .context("missing derivation inputs")?;
         let mut dependencies = BTreeSet::new();
         for (input, Input(selection)) in inputs {
+            if selection.outputs.is_empty() && self.inputs.is_none() {
+                continue;
+            }
+            let derivation = store_path(&input)?;
             for name in selection.outputs {
                 let output = Output {
-                    derivation: store_path(&input)?,
+                    derivation: derivation.clone(),
                     name,
                 };
                 output.installable()?;
                 dependencies.insert(output);
+            }
+            if let Some(inputs) = &mut self.inputs {
+                ensure!(derivation.ends_with(".drv"), "non-derivation graph input");
+                inputs.insert(derivation);
             }
         }
         let restore_only = !self.builds.contains(&derivation);
@@ -245,11 +254,21 @@ pub(super) fn parse(
     builds: &BTreeSet<String>,
     system: &str,
 ) -> Result<Vec<Node>> {
+    validate(parse_nodes(reader, builds, system, None)?)
+}
+
+pub(super) fn parse_nodes(
+    reader: impl Read,
+    builds: &BTreeSet<String>,
+    system: &str,
+    inputs: Option<&mut BTreeSet<String>>,
+) -> Result<Vec<Node>> {
     let mut json = serde_json::Deserializer::from_reader(reader);
     let mut graph = Graph {
         builds,
         system,
         graph: Vec::new(),
+        inputs,
     };
     Derivations {
         graph: &mut graph,
@@ -257,7 +276,10 @@ pub(super) fn parse(
     }
     .deserialize(&mut json)?;
     json.end()?;
-    let mut nodes = graph.graph;
+    Ok(graph.graph)
+}
+
+pub(super) fn validate(mut nodes: Vec<Node>) -> Result<Vec<Node>> {
     // Nix object order is immaterial, but parse_graph historically returned
     // derivations and their outputs in key order.
     nodes.sort_unstable_by(|a, b| a.output.cmp(&b.output));

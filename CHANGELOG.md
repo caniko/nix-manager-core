@@ -4,9 +4,9 @@
 
 ### Fixed
 
-- Native Nix build planning no longer loads the full recursive derivation
-  response into memory. Local and remote realization errors retain only the
-  last 64 KiB of stderr.
+- Native Nix build planning queries derivations in batches instead of asking Nix
+  for the whole closure at once. Planning and local and remote realization errors
+  retain only the last 64 KiB of stderr without writing a temporary log.
 
 ## [0.4.9] - 2026-11-19
 

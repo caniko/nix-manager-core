@@ -1,22 +1,234 @@
 //! Cancellation keeps worker process groups and retained graph lifetimes aligned.
 use super::*;
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::VecDeque;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::process::ExitStatus;
+use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-struct Worker(std::process::Child);
+pub(super) struct Worker {
+    child: Child,
+    reaped: bool,
+    stopped: Arc<AtomicBool>,
+    stderr: Option<JoinHandle<Result<Capture>>>,
+}
+
+impl Worker {
+    pub(super) fn spawn(command: &mut Command, parse_plan: bool) -> Result<Self> {
+        let child = command
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .context("start bounded Nix command")?;
+        let mut worker = Self {
+            child,
+            reaped: false,
+            stopped: Arc::new(AtomicBool::new(false)),
+            stderr: None,
+        };
+        let pipe = worker.child.stderr.take().expect("piped stderr");
+        let pipe = Pipe::new(pipe, Arc::clone(&worker.stopped))?;
+        worker.stderr = Some(thread::Builder::new().spawn(move || {
+            let mut reader = TailReader {
+                reader: pipe,
+                bytes: VecDeque::new(),
+                truncated: false,
+            };
+            let builds = if parse_plan {
+                plan::parse(BufReader::new(&mut reader))
+            } else {
+                Ok(BTreeSet::new())
+            };
+            // A malformed plan must not stop the drain or hide a command failure.
+            io::copy(&mut reader, &mut io::sink())?;
+            Ok(Capture {
+                bytes: reader.bytes,
+                truncated: reader.truncated,
+                builds,
+            })
+        })?);
+        Ok(worker)
+    }
+
+    pub(super) fn stdout(&mut self) -> io::Result<impl Read + Send> {
+        let pipe = self.child.stdout.take().expect("piped stdout");
+        Pipe::new(pipe, Arc::clone(&self.stopped))
+    }
+
+    pub(super) fn finish(
+        mut self,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        failure: &str,
+    ) -> Result<BTreeSet<String>> {
+        let result = self.wait(cancel, deadline);
+        self.stopped.store(true, Ordering::Release);
+        let capture = self.stderr.take().expect("started stderr reader").join();
+        let status = result?;
+        let Capture {
+            mut bytes,
+            truncated,
+            builds,
+        } = capture.expect("stderr reader panicked")?;
+        if !status.success() {
+            let marker = if truncated { TRUNCATED } else { "" };
+            bail!(
+                "{failure} ({status}): {marker}{}",
+                String::from_utf8_lossy(bytes.make_contiguous())
+            );
+        }
+        builds
+    }
+
+    fn wait(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<ExitStatus> {
+        let mut interrupted = None;
+        loop {
+            if interrupted.is_none() && cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                self.signal(libc::SIGINT);
+                interrupted = Some(Instant::now());
+            }
+            let timed_out = deadline.is_some_and(|until| Instant::now() >= until);
+            if timed_out
+                || interrupted.is_some_and(|since| since.elapsed() >= Duration::from_secs(10))
+                || self.exited()?
+            {
+                self.signal(libc::SIGKILL);
+                if interrupted.is_some() || timed_out {
+                    let cleanup_deadline = Instant::now() + Duration::from_secs(10);
+                    while group_is_live(self.child.id())? {
+                        ensure!(
+                            Instant::now() < cleanup_deadline,
+                            "stopped Nix process group did not drain"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let status = self.child.wait().context("reap Nix command")?;
+                self.reaped = true;
+                ensure!(
+                    interrupted.is_none(),
+                    "Nix worker cancelled after process-group cleanup"
+                );
+                ensure!(!timed_out, "Nix derivation query deadline exceeded");
+                return Ok(status);
+            }
+            let interval = Duration::from_millis(10);
+            thread::sleep(deadline.map_or(interval, |until| {
+                interval.min(until.saturating_duration_since(Instant::now()))
+            }));
+        }
+    }
+
+    fn exited(&self) -> io::Result<bool> {
+        // Observe without reaping: the group's ID stays ours until after SIGKILL.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            Ok(unsafe { info.assume_init().si_pid() } != 0)
+        } else {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // The unreaped child created its own process group before exec.
+        unsafe { libc::kill(-(self.child.id() as i32), signal) };
+    }
+}
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            // The child created its own process group before exec. Killing that
-            // group cannot target the caller or other backend workers.
-            unsafe {
-                libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+        self.stopped.store(true, Ordering::Release);
+        if !self.reaped {
+            self.signal(libc::SIGKILL);
+            let _ = self.child.wait();
+        }
+        if let Some(reader) = self.stderr.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+// A descendant can outlive the timeout wrapper or leave its process group.
+// Once the controller stops, read only the bytes already queued in the pipe.
+struct Pipe<R> {
+    reader: R,
+    stopped: Arc<AtomicBool>,
+    remaining: Option<usize>,
+}
+
+impl<R: AsRawFd> Pipe<R> {
+    fn new(reader: R, stopped: Arc<AtomicBool>) -> io::Result<Self> {
+        if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            reader,
+            stopped,
+            remaining: None,
+        })
+    }
+}
+
+impl<R: Read + AsRawFd> Read for Pipe<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let fd = self.reader.as_raw_fd();
+        loop {
+            if self.remaining.is_none() && self.stopped.load(Ordering::Acquire) {
+                let mut available: libc::c_int = 0;
+                if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) } == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.remaining = Some(available as usize);
             }
-            let _ = self.0.wait();
+            let len = buffer.len().min(self.remaining.unwrap_or(usize::MAX));
+            if len == 0 {
+                return Ok(0);
+            }
+            match self.reader.read(&mut buffer[..len]) {
+                Ok(count) => {
+                    if let Some(remaining) = &mut self.remaining {
+                        *remaining -= count;
+                    }
+                    return Ok(count);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let mut pipe = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    if unsafe { libc::poll(&mut pipe, 1, 50) } == -1 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() != io::ErrorKind::Interrupted {
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 }
@@ -47,80 +259,42 @@ impl Native {
             !cancel.load(Ordering::SeqCst),
             "Nix worker cancelled before execution"
         );
-        // A file avoids pipe backpressure while the controller watches signals.
-        let stderr = tempfile::tempfile()?;
-        let mut worker = Worker(
-            command
-                .stdout(Stdio::null())
-                .stderr(stderr.try_clone()?)
-                .process_group(0)
-                .spawn()
-                .context("start cancellable Nix worker")?,
-        );
-        let mut interrupted = None;
-        let status = loop {
-            if let Some(status) = worker.0.try_wait()? {
-                if interrupted.is_some() {
-                    // A shell may exit on SIGINT while background descendants
-                    // ignore it. Drain the group before releasing caller roots.
-                    unsafe {
-                        libc::kill(-(worker.0.id() as i32), libc::SIGKILL);
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while group_is_live(worker.0.id())? {
-                        ensure!(
-                            Instant::now() < deadline,
-                            "cancelled Nix process group did not drain"
-                        );
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                break status;
-            }
-            if cancel.load(Ordering::SeqCst) && interrupted.is_none() {
-                unsafe {
-                    libc::kill(-(worker.0.id() as i32), libc::SIGINT);
-                }
-                interrupted = Some(Instant::now());
-            }
-            if interrupted.is_some_and(|since| since.elapsed() >= Duration::from_secs(10)) {
-                unsafe {
-                    libc::kill(-(worker.0.id() as i32), libc::SIGKILL);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-
-        ensure!(
-            interrupted.is_none(),
-            "Nix worker cancelled after process-group cleanup"
-        );
-        check_status(status, &stderr, failure)
+        command.stdout(Stdio::null());
+        Worker::spawn(&mut command, false)?.finish(Some(cancel), None, failure)?;
+        Ok(())
     }
 }
 
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 const TRUNCATED: &str = "[earlier stderr truncated]\n";
 
-pub(super) fn check_status(status: ExitStatus, stderr: &fs::File, failure: &str) -> Result<()> {
-    if status.success() {
-        return Ok(());
-    }
-    let (bytes, truncated) = stderr_tail(stderr)?;
-    let marker = if truncated { TRUNCATED } else { "" };
-    bail!(
-        "{failure} ({status}): {marker}{}",
-        String::from_utf8_lossy(&bytes)
-    );
+struct Capture {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+    builds: Result<BTreeSet<String>>,
 }
 
-fn stderr_tail(mut file: &fs::File) -> io::Result<(Vec<u8>, bool)> {
-    let len = file.metadata()?.len();
-    let start = len.saturating_sub(STDERR_TAIL_BYTES as u64);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity((len - start) as usize);
-    file.take(len - start).read_to_end(&mut bytes)?;
-    Ok((bytes, start != 0))
+struct TailReader<R> {
+    reader: R,
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl<R: Read> Read for TailReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let len = self.reader.read(buffer)?;
+        let keep = len.min(STDERR_TAIL_BYTES);
+        if keep != 0 {
+            if self.bytes.is_empty() {
+                self.bytes.reserve_exact(STDERR_TAIL_BYTES);
+            }
+            let discard = (self.bytes.len() + keep).saturating_sub(STDERR_TAIL_BYTES);
+            self.truncated |= discard != 0 || keep != len;
+            self.bytes.drain(..discard);
+            self.bytes.extend(&buffer[len - keep..len]);
+        }
+        Ok(len)
+    }
 }
 
 fn group_is_live(group: u32) -> Result<bool> {
@@ -166,6 +340,7 @@ mod tests {
                  i=$((i + 1))\n\
              done\n\
              printf 'last-marker\\n' >&2\n\
+             sleep 30 &\n\
              exit \"$1\"\n",
         )
         .unwrap();
