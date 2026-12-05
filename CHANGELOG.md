@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Native Nix build planning no longer loads the full recursive derivation
+  response into memory. Local and remote realization errors retain only the
+  last 64 KiB of stderr.
+
 ## [0.4.9] - 2026-11-19
 
 ### Fixed
