@@ -9,14 +9,16 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, BufReader};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output as ProcessOutput};
+use std::process::{Command, Output as ProcessOutput, Stdio};
 
 mod execution;
+mod graph;
+mod plan;
 mod remote;
 
 /// Exact input-addressed output identity.
@@ -75,10 +77,12 @@ fn default_query_timeout() -> u64 {
 
 impl Native {
     fn command(&self, arguments: &[String]) -> Result<ProcessOutput> {
-        self.command_with_timeout(arguments, self.query_timeout_seconds)
+        self.timed_command(arguments, self.query_timeout_seconds)?
+            .output()
+            .context("run bounded Nix backend command")
     }
 
-    fn command_with_timeout(&self, arguments: &[String], seconds: u64) -> Result<ProcessOutput> {
+    fn timed_command(&self, arguments: &[String], seconds: u64) -> Result<Command> {
         ensure!(
             self.nix.is_absolute() && self.timeout.is_absolute(),
             "backend tools must be absolute paths"
@@ -87,58 +91,52 @@ impl Native {
             (1..=86_400).contains(&seconds),
             "backend timeout out of range"
         );
-        Command::new(&self.timeout)
+        let mut command = Command::new(&self.timeout);
+        command
             .args(["--signal=TERM", "--kill-after=10s"])
             .arg(seconds.to_string())
             .arg(&self.nix)
             .args(arguments)
             .env("LC_ALL", "C")
-            .env("NO_COLOR", "1")
-            .output()
-            .context("run bounded Nix backend command")
-    }
-
-    fn capture(&self, arguments: &[String]) -> Result<Vec<u8>> {
-        let result = self.command(arguments)?;
-        ensure!(
-            result.status.success(),
-            "Nix backend failed ({}): {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        );
-        Ok(result.stdout)
+            .env("NO_COLOR", "1");
+        Ok(command)
     }
 
     /// Inspect exact static derivations without evaluating an installable/flake.
     pub fn plan(&self, roots: &[Output]) -> Result<Vec<Node>> {
         ensure!(!roots.is_empty(), "empty native root set");
-        let mut args = vec![
-            "derivation".into(),
-            "show".into(),
-            "--no-allow-import-from-derivation".into(),
-            "--recursive".into(),
-        ];
+        let mut dry_run = self.build_args(true, false);
+        let mut show = [
+            "derivation",
+            "show",
+            "--no-allow-import-from-derivation",
+            "--recursive",
+        ]
+        .map(String::from)
+        .to_vec();
         for root in roots {
-            root.installable()?;
-            args.push(root.derivation.clone());
+            dry_run.push(root.installable()?);
+            show.push(root.derivation.clone());
         }
-        let raw = self.capture(&args)?;
-        let mut args = self.build_args(true, false);
-        args.extend(
-            roots
-                .iter()
-                .map(Output::installable)
-                .collect::<Result<Vec<_>>>()?,
-        );
-        let plan = self.command(&args)?;
-        ensure!(
-            plan.status.success(),
-            "Nix build planning failed: {}",
-            String::from_utf8_lossy(&plan.stderr)
-        );
-        let builds =
-            parse_build_plan(&String::from_utf8(plan.stderr).context("non-UTF8 build plan")?)?;
-        let graph = parse_graph(&raw, &builds, &self.system)?;
+        let builds = self.dry_run(&dry_run, "Nix build planning failed")?;
+        let stderr = tempfile::tempfile()?;
+        let mut child = self
+            .timed_command(&show, self.query_timeout_seconds)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(stderr.try_clone()?)
+            .spawn()
+            .context("start Nix derivation query")?;
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let graph = graph::parse(&mut stdout, &builds, &self.system);
+        if graph.is_err() {
+            // Let timeout finish supervising the command even if parsing stopped
+            // early. In particular, keep the real exit status and stderr.
+            let _ = io::copy(&mut stdout, &mut io::sink());
+        }
+        let status = child.wait().context("wait for Nix derivation query")?;
+        execution::check_status(status, &stderr, "Nix backend failed")?;
+        let graph = graph?;
         for root in roots {
             ensure!(
                 graph.iter().any(|node| &node.output == root),
@@ -207,13 +205,15 @@ impl Native {
     pub fn realise(&self, node: &Node) -> Result<()> {
         let mut args = self.build_args(false, node.restore_only);
         args.push(node.output.installable()?);
-        let result = self.command_with_timeout(&args, self.timeout_seconds)?;
-        ensure!(
-            result.status.success(),
-            "Nix realization failed ({}): {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        );
+        let stderr = tempfile::tempfile()?;
+        let status = self
+            .timed_command(&args, self.timeout_seconds)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr.try_clone()?)
+            .status()
+            .context("run bounded Nix backend command")?;
+        execution::check_status(status, &stderr, "Nix realization failed")?;
         ensure!(
             self.valid(&node.path)?,
             "Nix returned without the requested output {}",
@@ -265,28 +265,7 @@ pub fn retain_paths(directory: &Path, paths: &BTreeSet<String>) -> Result<()> {
 /// Nix's successful C-locale dry-run list. Only standalone, validated store paths
 /// in the build section count. A warning mentioning a derivation cannot enroll it.
 pub fn parse_build_plan(raw: &str) -> Result<BTreeSet<String>> {
-    let mut builds = BTreeSet::new();
-    let mut in_builds = false;
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.ends_with("will be built:") {
-            in_builds = true;
-            continue;
-        }
-        if line.contains("will be fetched") {
-            in_builds = false;
-            continue;
-        }
-        if in_builds && line.starts_with("/nix/store/") {
-            store_path(line)?;
-            ensure!(
-                line.ends_with(".drv"),
-                "unexpected item in Nix build plan: {line}"
-            );
-            builds.insert(line.into());
-        }
-    }
-    Ok(builds)
+    plan::parse(raw.as_bytes(), "non-UTF8 build plan")
 }
 
 fn store_path(raw: &str) -> Result<String> {
@@ -319,7 +298,7 @@ fn store_path(raw: &str) -> Result<String> {
 /// Store path of a fixed-output derivation output carrying only `hash` and
 /// `method` (Nix's `makeFixedOutputPath`, no references). `None` for floating
 /// outputs and for methods other than `nar`/`flat`.
-fn fixed_output_path(derivation: &str, output: &str, spec: &Value) -> Option<String> {
+fn fixed_output_path(derivation: &str, output: &str, spec: &graph::OutputSpec) -> Option<String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -329,12 +308,12 @@ fn fixed_output_path(derivation: &str, output: &str, spec: &Value) -> Option<Str
             s
         })
     };
-    let recursive = match spec.get("method")?.as_str()? {
+    let recursive = match spec.method.as_deref()? {
         "nar" => true,
         "flat" => false,
         _ => return None,
     };
-    let (algo, b64) = spec.get("hash")?.as_str()?.split_once('-')?;
+    let (algo, b64) = spec.hash.as_deref()?.split_once('-')?;
     let digest = hex(&STANDARD.decode(b64).ok()?);
     let name = derivation
         .strip_prefix("/nix/store/")?
@@ -372,90 +351,7 @@ fn fixed_output_path(derivation: &str, output: &str, spec: &Value) -> Option<Str
 /// Parse both Nix's original derivation map and the v4 envelope with basename keys.
 /// Definitions retain canonical dependencies even when restoration prunes them.
 pub fn parse_graph(raw: &[u8], builds: &BTreeSet<String>, system: &str) -> Result<Vec<Node>> {
-    let document: Value = serde_json::from_slice(raw)?;
-    if let Some(version) = document.get("version") {
-        ensure!(
-            version.as_u64() == Some(4),
-            "unsupported Nix derivation JSON version"
-        );
-    }
-    let drvs = document
-        .get("derivations")
-        .unwrap_or(&document)
-        .as_object()
-        .context("missing derivation map")?;
-    let mut graph = Vec::new();
-    for (path, drv) in drvs {
-        let derivation = store_path(path)?;
-        ensure!(derivation.ends_with(".drv"), "non-derivation graph entry");
-        let native_system = drv
-            .get("system")
-            .and_then(Value::as_str)
-            .context("derivation missing system")?;
-        let outputs = drv
-            .get("outputs")
-            .and_then(Value::as_object)
-            .context("missing derivation outputs")?;
-        let mut dependencies = BTreeSet::new();
-        let inputs = drv
-            .get("inputDrvs")
-            .or_else(|| drv.pointer("/inputs/drvs"))
-            .and_then(Value::as_object)
-            .context("missing derivation inputs")?;
-        for (input, selection) in inputs {
-            if let Some(dynamic) = selection.get("dynamicOutputs") {
-                ensure!(
-                    dynamic.as_object().is_some_and(|m| m.is_empty()),
-                    "dynamic derivation outputs require a different backend"
-                );
-            }
-            let names = selection
-                .as_array()
-                .or_else(|| selection.get("outputs").and_then(Value::as_array))
-                .context("unknown input output selection")?;
-            for name in names {
-                let output = Output {
-                    derivation: store_path(input)?,
-                    name: name.as_str().context("non-string input output")?.into(),
-                };
-                output.installable()?;
-                dependencies.insert(output);
-            }
-        }
-        for (name, output) in outputs {
-            let path = match output.get("path").and_then(Value::as_str) {
-                Some(p) if !p.is_empty() => p.to_owned(),
-                // Nix 2.34 (derivation JSON v4) omits the path of fixed-output outputs.
-                _ => fixed_output_path(&derivation, name, output)
-                    .context("floating/content-addressed outputs require a different backend")?,
-            };
-            let output = Output {
-                derivation: derivation.clone(),
-                name: name.clone(),
-            };
-            output.installable()?;
-            let restore_only = !builds.contains(&derivation);
-            ensure!(
-                restore_only || native_system == system || native_system == "builtin",
-                "native build for incompatible system {native_system}"
-            );
-            graph.push(Node {
-                output,
-                path: store_path(&path)?,
-                dependencies: dependencies.clone(),
-                restore_only,
-            });
-        }
-    }
-    let outputs: BTreeSet<_> = graph.iter().map(|node| node.output.clone()).collect();
-    for node in &graph {
-        ensure!(
-            node.dependencies.is_subset(&outputs),
-            "incomplete output graph for {:?}",
-            node.output
-        );
-    }
-    Ok(graph)
+    graph::parse(raw, builds, system)
 }
 
 #[cfg(test)]
@@ -579,6 +475,68 @@ mod tests {
                 .find(|x| x.output.derivation == drv(h, n))
                 .unwrap();
             assert_eq!(node.path, format!("/nix/store/{out}-{n}"));
+        }
+    }
+
+    #[test]
+    fn streaming_graph_skips_large_unneeded_fields() {
+        use std::io::Read;
+
+        let drv = path("one.drv");
+        let out = path("one");
+        let start = format!(r#"{{"{drv}":{{"env":{{"UNUSED":""#);
+        let end = format!(
+            r#""] ,"system":"builtin","outputs":{{"out":{{"path":"{out}"}}}},"inputDrvs":{{}}}}}}"#
+        );
+        let reader = start
+            .as_bytes()
+            .chain(io::repeat(b'e').take(2 * 1024 * 1024))
+            .chain(br#""},"args":[""#.as_slice())
+            .chain(io::repeat(b'a').take(2 * 1024 * 1024))
+            .chain(end.as_bytes());
+        let builds = BTreeSet::from([drv.clone()]);
+        let graph = graph::parse(BufReader::new(reader), &builds, "x86_64-linux").unwrap();
+        let [node] = graph.as_slice() else {
+            panic!("expected exactly one output, got {graph:?}");
+        };
+        assert_eq!(
+            node.output,
+            Output {
+                derivation: drv,
+                name: "out".into()
+            }
+        );
+        assert_eq!(node.path, out);
+        assert!(node.dependencies.is_empty());
+        assert!(!node.restore_only);
+    }
+
+    #[test]
+    fn streaming_graph_rejects_malformed_and_invalid_documents() {
+        let drv = path("one.drv");
+        let out = path("one");
+        for raw in [
+            format!(r#"{{"{drv}":{{"env":{{"BAD":[1,]}}}}}}"#),
+            format!(r#"{{"{drv}":{{"outputs":{{}},"inputDrvs":{{}}}}}}"#),
+            format!(r#"{{"{drv}":{{"system":"builtin","outputs":[],"inputDrvs":{{}}}}}}"#),
+            format!(
+                r#"{{"{drv}":{{"system":"builtin","outputs":{{"out":{{"path":"{out}"}}}},"inputDrvs":false}}}}"#
+            ),
+            format!(
+                r#"{{"{drv}":{{"system":"builtin","outputs":{{"out":{{"path":"{out}"}}}},"inputDrvs":{{"{drv}":[7]}}}}}}"#
+            ),
+            r#"{"derivations":{},"version":3}"#.into(),
+            r#"{"derivations":{},"version":4} {}"#.into(),
+        ] {
+            assert!(
+                graph::parse(
+                    BufReader::new(raw.as_bytes()),
+                    &BTreeSet::new(),
+                    "x86_64-linux"
+                )
+                .is_err(),
+                "{raw}"
+            );
         }
     }
 

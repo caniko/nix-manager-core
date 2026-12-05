@@ -1,6 +1,8 @@
 //! Cancellation keeps worker process groups and retained graph lifetimes aligned.
 use super::*;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,13 +27,7 @@ impl Native {
     pub fn realise_cancellable(&self, node: &Node, cancel: &AtomicBool) -> Result<()> {
         let mut args = self.build_args(false, node.restore_only);
         args.push(node.output.installable()?);
-        let result = self.command_cancellable(&args, cancel)?;
-        ensure!(
-            result.status.success(),
-            "Nix realization failed ({}): {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        );
+        self.command_cancellable(&args, cancel, "Nix realization failed")?;
         ensure!(
             self.valid(&node.path)?,
             "Nix returned without the requested output {}",
@@ -44,31 +40,18 @@ impl Native {
         &self,
         args: &[String],
         cancel: &AtomicBool,
-    ) -> Result<ProcessOutput> {
-        ensure!(
-            self.nix.is_absolute() && self.timeout.is_absolute(),
-            "backend tools must be absolute paths"
-        );
-        ensure!(
-            (1..=86_400).contains(&self.timeout_seconds),
-            "backend timeout out of range"
-        );
+        failure: &str,
+    ) -> Result<()> {
+        let mut command = self.timed_command(args, self.timeout_seconds)?;
         ensure!(
             !cancel.load(Ordering::SeqCst),
             "Nix worker cancelled before execution"
         );
-        // Files avoid pipe backpressure while the controller watches signals.
-        let stdout = tempfile::tempfile()?;
+        // A file avoids pipe backpressure while the controller watches signals.
         let stderr = tempfile::tempfile()?;
         let mut worker = Worker(
-            Command::new(&self.timeout)
-                .args(["--signal=TERM", "--kill-after=10s"])
-                .arg(self.timeout_seconds.to_string())
-                .arg(&self.nix)
-                .args(args)
-                .env("LC_ALL", "C")
-                .env("NO_COLOR", "1")
-                .stdout(stdout.try_clone()?)
+            command
+                .stdout(Stdio::null())
                 .stderr(stderr.try_clone()?)
                 .process_group(0)
                 .spawn()
@@ -107,23 +90,37 @@ impl Native {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        use std::io::{Read, Seek};
-        let read = |mut file: fs::File| -> Result<Vec<u8>> {
-            file.rewind()?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
+
         ensure!(
             interrupted.is_none(),
             "Nix worker cancelled after process-group cleanup"
         );
-        Ok(ProcessOutput {
-            status,
-            stdout: read(stdout)?,
-            stderr: read(stderr)?,
-        })
+        check_status(status, &stderr, failure)
     }
+}
+
+const STDERR_TAIL_BYTES: usize = 64 * 1024;
+const TRUNCATED: &str = "[earlier stderr truncated]\n";
+
+pub(super) fn check_status(status: ExitStatus, stderr: &fs::File, failure: &str) -> Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    let (bytes, truncated) = stderr_tail(stderr)?;
+    let marker = if truncated { TRUNCATED } else { "" };
+    bail!(
+        "{failure} ({status}): {marker}{}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+fn stderr_tail(mut file: &fs::File) -> io::Result<(Vec<u8>, bool)> {
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(STDERR_TAIL_BYTES as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.take(len - start).read_to_end(&mut bytes)?;
+    Ok((bytes, start != 0))
 }
 
 fn group_is_live(group: u32) -> Result<bool> {
@@ -150,6 +147,53 @@ fn group_is_live(group: u32) -> Result<bool> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn noisy_worker_discards_stdout_and_reports_only_the_stderr_tail_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let nix = root.path().join("nix");
+        let timeout = root.path().join("timeout");
+        fs::write(&timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n").unwrap();
+        fs::write(
+            &nix,
+            "#!/bin/sh\n\
+             test -c /dev/stdout || exit 99\n\
+             printf 'early-marker\\n' >&2\n\
+             i=0\n\
+             while [ \"$i\" -lt 4096 ]; do\n\
+                 printf 'noisy stdout abcdefghijklmnopqrstuvwxyz\\n'\n\
+                 printf 'abcdefghijklmnopqrstuvwxyz\\n' >&2\n\
+                 i=$((i + 1))\n\
+             done\n\
+             printf 'last-marker\\n' >&2\n\
+             exit \"$1\"\n",
+        )
+        .unwrap();
+        for path in [&nix, &timeout] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let native = Native {
+            nix,
+            timeout,
+            timeout_seconds: 2,
+            query_timeout_seconds: 1,
+            system: "x86_64-linux".into(),
+            gc_roots: root.path().into(),
+            substitutes: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let run =
+            |status: &str| native.command_cancellable(&[status.into()], &cancel, "worker failed");
+        run("0").unwrap();
+        let error = run("7").unwrap_err().to_string();
+        let tail = error
+            .strip_prefix(&format!("worker failed (exit status: 7): {TRUNCATED}"))
+            .expect("exit status and truncation marker");
+        assert_eq!(tail.len(), STDERR_TAIL_BYTES);
+        assert!(tail.ends_with("last-marker\n"));
+        assert!(!tail.contains("early-marker"));
+        assert!(!tail.contains("noisy stdout"));
+    }
 
     #[test]
     fn cancellation_drains_the_owned_process_group_before_returning() {
@@ -188,7 +232,7 @@ mod tests {
                 cancel.store(true, Ordering::SeqCst);
             });
             assert!(backend
-                .command_cancellable(&[], &cancel)
+                .command_cancellable(&[], &cancel, "Nix realization failed")
                 .unwrap_err()
                 .to_string()
                 .contains("cancelled"));
