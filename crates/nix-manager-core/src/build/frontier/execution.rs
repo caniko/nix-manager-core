@@ -115,6 +115,7 @@ impl Worker {
         cancel: Option<&AtomicBool>,
         deadline: Option<Instant>,
     ) -> Result<ExitStatus> {
+        let block = cancel.is_none() && deadline.is_none();
         let mut interrupted = None;
         loop {
             if interrupted.is_none() && cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -124,7 +125,7 @@ impl Worker {
             let timed_out = deadline.is_some_and(|until| Instant::now() >= until);
             if timed_out
                 || interrupted.is_some_and(|since| since.elapsed() >= Duration::from_secs(10))
-                || self.exited()?
+                || self.exited(block)?
             {
                 self.signal(libc::SIGKILL);
                 if interrupted.is_some() || timed_out {
@@ -153,25 +154,25 @@ impl Worker {
         }
     }
 
-    fn exited(&self) -> io::Result<bool> {
+    fn exited(&self, block: bool) -> io::Result<bool> {
         // Observe without reaping: the group's ID stays ours until after SIGKILL.
+        let flags = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
+        let pid = self.child.id();
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.child.id(),
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            Ok(unsafe { info.assume_init().si_pid() } != 0)
-        } else {
+        loop {
+            // SAFETY: info points to writable siginfo_t storage for this call.
+            let result = unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), flags) };
+            if result == 0 {
+                // SAFETY: waitid supplies SIGCHLD info for an exited child.
+                // With WNOHANG and no exit, si_pid is zero.
+                return Ok(unsafe { info.assume_init_ref().si_pid() } != 0);
+            }
             let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                Ok(false)
-            } else {
-                Err(error)
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+            if !block {
+                return Ok(false);
             }
         }
     }

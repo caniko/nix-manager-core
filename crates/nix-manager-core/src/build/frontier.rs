@@ -79,10 +79,13 @@ fn default_query_timeout() -> u64 {
 fn derivation_batch_len(pending: &VecDeque<String>) -> usize {
     const MAX_COUNT: usize = 128;
     const MAX_BYTES: u64 = 4 * 1024 * 1024;
-    const UNKNOWN_BYTES: u64 = 32 * 1024;
     let mut remaining = MAX_BYTES;
     for (index, path) in pending.iter().take(MAX_COUNT).enumerate() {
-        let bytes = fs::metadata(path).map_or(UNKNOWN_BYTES, |metadata| metadata.len());
+        let Ok(metadata) = fs::metadata(path) else {
+            // With no size bound, query this derivation on its own.
+            return index.max(1);
+        };
+        let bytes = metadata.len();
         if index != 0 && bytes > remaining {
             return index;
         }
@@ -827,7 +830,29 @@ mod tests {
     }
 
     #[test]
-    fn planning_walks_bounded_batches_and_deduplicates_shared_inputs() {
+    fn derivation_batches_cap_known_counts_and_isolate_unknown_sizes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pending = VecDeque::new();
+        for index in 0..129 {
+            let path = temp.path().join(format!("{index}.drv"));
+            fs::write(&path, "x").unwrap();
+            pending.push_back(path.into_os_string().into_string().unwrap());
+        }
+        symlink("unstatable.drv", temp.path().join("unstatable.drv")).unwrap();
+        for name in ["missing.drv", "unstatable.drv"] {
+            let path = temp.path().join(name);
+            pending.push_back(path.into_os_string().into_string().unwrap());
+        }
+        for expected in [128, 1, 1, 1] {
+            let count = derivation_batch_len(&pending);
+            assert_eq!(count, expected);
+            pending.drain(..count);
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn planning_walks_unknown_size_singletons_and_deduplicates_shared_inputs() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().unwrap();
@@ -902,7 +927,8 @@ mod tests {
             name: "out".into(),
         }];
         let graph = native.plan(&roots).unwrap();
-        assert_eq!(fs::read_to_string(&log).unwrap(), "1\n128\n3\n");
+        // The fake store paths have no local metadata; each must be queried alone.
+        assert_eq!(fs::read_to_string(&log).unwrap(), "1\n".repeat(132));
         assert_eq!(graph.len(), 132);
         let root = graph.iter().find(|node| node.output == roots[0]).unwrap();
         assert_eq!(root.dependencies.len(), 130);
@@ -924,6 +950,6 @@ mod tests {
         };
         let error = native.plan(&roots).unwrap_err();
         assert_eq!(error.to_string(), "Nix derivation query deadline exceeded");
-        assert_eq!(fs::read_to_string(log).unwrap(), "1\n128\n");
+        assert_eq!(fs::read_to_string(log).unwrap(), "1\n1\n");
     }
 }
