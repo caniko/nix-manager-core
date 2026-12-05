@@ -949,7 +949,7 @@ mod tests {
             &stub,
             format!(
                 "# test stub\n{}\n",
-                age::plugin::Identity::default_for_plugin("test")
+                age::plugin::Identity::default_for_plugin("test").unwrap()
             ),
         )
         .unwrap();
@@ -985,7 +985,7 @@ mod tests {
             &absent,
             format!(
                 "# absent stub\n{}\n",
-                age::plugin::Identity::default_for_plugin("absent")
+                age::plugin::Identity::default_for_plugin("absent").unwrap()
             ),
         )
         .unwrap();
