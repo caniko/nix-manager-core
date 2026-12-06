@@ -44,5 +44,7 @@ base64 = "0.21"
 tempfile.workspace = true
 age.workspace = true
 age-core.workspace = true
+# Keep downstream lockfiles above the RUSTSEC-2026-0620 fix.
+curve25519-dalek = { version = "5.1.0", default-features = false }
 
 [dev-dependencies]

@@ -55,6 +55,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo package -p nix-manager-core --allow-dirty
 ```
 
-The package is being prepared for its first registry publication. Versioned
-registry consumption is qualified only after hosted review, CI, and publication
-complete; a local package build does not establish publication.
+Versioned registry consumption is qualified only after hosted review, CI, and
+publication complete; a local package build does not establish publication.
