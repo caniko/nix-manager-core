@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-06
+
+### Security
+
+- Updated `url` and the `age` dependency chain to fix RUSTSEC-2026-0592 and
+  RUSTSEC-2026-0620 without audit exceptions.
+
 ### Fixed
 
 - Native Nix build planning limits each derivation query to 128 paths and an
@@ -9,8 +16,6 @@
   Planning, realization, and output verification retain only the last 64 KiB
   of stderr. An unregistered output still counts as a cache miss if Nix emits
   more diagnostics after reporting it.
-- Updated `url` and the `age` dependency chain to fix RUSTSEC-2026-0592 and
-  RUSTSEC-2026-0620 without audit exceptions.
 
 ## [0.4.9] - 2026-11-19
 
@@ -157,7 +162,9 @@
 
 Deployment integration and performance qualification remain consumer-owned gates.
 
-[Unreleased]: https://github.com/caniko/nix-manager-core/compare/0.4.8...HEAD
+[Unreleased]: https://github.com/caniko/nix-manager-core/compare/0.4.10...HEAD
+[0.4.10]: https://github.com/caniko/nix-manager-core/compare/0.4.9...0.4.10
+[0.4.9]: https://github.com/caniko/nix-manager-core/compare/0.4.8...0.4.9
 [0.4.8]: https://github.com/caniko/nix-manager-core/compare/0.4.6...0.4.8
 [0.4.5]: https://github.com/caniko/nix-manager-core/compare/0.4.3...0.4.5
 [0.4.3]: https://github.com/caniko/nix-manager-core/compare/0.4.2...0.4.3
