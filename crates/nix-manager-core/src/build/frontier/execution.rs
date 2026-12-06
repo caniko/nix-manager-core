@@ -435,17 +435,19 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args([
             "-c",
-            "trap 'exit 0' INT TERM; sleep 30 & printf '%s\\n' \"$!\" > \"$1\"; wait",
+            r#"trap 'exit 0' INT TERM
+/bin/sh -c 'trap "" INT; printf "%s\n" "$$" > "$1"; exec sleep 30' descendant "$1" &
+wait"#,
             "worker",
         ]);
         command.arg(&pidfile);
         let worker = Worker::spawn(&mut command, Stderr::Tail).unwrap();
-        // Cancel only once the real process group contains a descendant.
+        // The descendant reports readiness after making SIGINT insufficient.
         let ready_by = Instant::now() + Duration::from_secs(5);
         let pid = loop {
             if let Some(pid) = fs::read_to_string(&pidfile)
                 .ok()
-                .and_then(|value| value.trim().parse::<u32>().ok())
+                .and_then(|value| value.strip_suffix('\n')?.parse::<u32>().ok())
             {
                 break pid;
             }
