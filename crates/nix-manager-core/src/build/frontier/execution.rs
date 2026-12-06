@@ -484,10 +484,12 @@ wait"#,
         assert!(started.elapsed() < Duration::from_secs(12));
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => assert!(
-                stat.rsplit_once(") ").unwrap().1.starts_with('Z'),
+                stat.rsplit_once(") ").unwrap().1.starts_with(['Z', 'X']),
                 "descendant remained live after cancellation"
             ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) => {}
             Err(error) => panic!("read descendant status: {error}"),
         }
     }
