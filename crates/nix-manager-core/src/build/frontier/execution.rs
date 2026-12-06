@@ -431,48 +431,38 @@ mod tests {
     #[test]
     fn cancellation_drains_the_owned_process_group_before_returning() {
         let root = tempfile::tempdir().unwrap();
-        let script = root.path().join("nix");
         let pidfile = root.path().join("descendant");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ntrap 'exit 0' INT TERM\nsleep 30 &\necho $! > '{}'\nwait\n",
-                pidfile.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let backend = Native {
-            nix: script,
-            timeout: PathBuf::from("/usr/bin/env"),
-            timeout_seconds: 60,
-            query_timeout_seconds: 1,
-            system: "x86_64-linux".into(),
-            gc_roots: root.path().into(),
-            substitutes: false,
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "trap 'exit 0' INT TERM; sleep 30 & printf '%s\\n' \"$!\" > \"$1\"; wait",
+            "worker",
+        ]);
+        command.arg(&pidfile);
+        let worker = Worker::spawn(&mut command, Stderr::Tail).unwrap();
+        // Cancel only once the real process group contains a descendant.
+        let ready_by = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < ready_by,
+                "worker did not start a descendant"
+            );
+            thread::sleep(Duration::from_millis(10));
         };
-        // Use a transparent timeout fixture, so the real process group contains
-        // both the worker and a descendant instead of testing a mocked signal.
-        let timeout = root.path().join("timeout");
-        fs::write(&timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n").unwrap();
-        fs::set_permissions(&timeout, fs::Permissions::from_mode(0o700)).unwrap();
-        let backend = Native { timeout, ..backend };
-        let cancel = AtomicBool::new(false);
         let started = Instant::now();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(100));
-                cancel.store(true, Ordering::SeqCst);
-            });
-            assert!(backend
-                .command_cancellable(&[], &cancel, "Nix realization failed")
-                .unwrap_err()
-                .to_string()
-                .contains("cancelled"));
-        });
+        let cancel = AtomicBool::new(true);
+        let error = worker
+            .finish(Some(&cancel), None, "Nix realization failed")
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
         assert!(started.elapsed() < Duration::from_secs(12));
-        let pid = fs::read_to_string(pidfile).unwrap();
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
             assert!(
                 stat.rsplit_once(") ").unwrap().1.starts_with('Z'),
                 "descendant remained live after cancellation"
