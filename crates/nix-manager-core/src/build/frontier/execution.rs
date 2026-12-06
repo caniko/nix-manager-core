@@ -431,52 +431,66 @@ mod tests {
     #[test]
     fn cancellation_drains_the_owned_process_group_before_returning() {
         let root = tempfile::tempdir().unwrap();
-        let script = root.path().join("nix");
         let pidfile = root.path().join("descendant");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ntrap 'exit 0' INT TERM\nsleep 30 &\necho $! > '{}'\nwait\n",
-                pidfile.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let backend = Native {
-            nix: script,
-            timeout: PathBuf::from("/usr/bin/env"),
-            timeout_seconds: 60,
+        let timeout = root.path().join("timeout");
+        fs::write(&timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n").unwrap();
+        fs::set_permissions(&timeout, fs::Permissions::from_mode(0o700)).unwrap();
+        let native = Native {
+            nix: "/bin/sh".into(),
+            timeout,
+            timeout_seconds: 2,
             query_timeout_seconds: 1,
             system: "x86_64-linux".into(),
             gc_roots: root.path().into(),
             substitutes: false,
         };
-        // Use a transparent timeout fixture, so the real process group contains
-        // both the worker and a descendant instead of testing a mocked signal.
-        let timeout = root.path().join("timeout");
-        fs::write(&timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n").unwrap();
-        fs::set_permissions(&timeout, fs::Permissions::from_mode(0o700)).unwrap();
-        let backend = Native { timeout, ..backend };
-        let cancel = AtomicBool::new(false);
+        let args = [
+            "-c",
+            r#"trap 'exit 0' INT TERM
+/bin/sh -c 'trap "" INT; printf "%s\n" "$$" > "$1"; exec sleep 30' descendant "$1" &
+wait"#,
+            "worker",
+            pidfile.to_str().unwrap(),
+        ]
+        .map(String::from);
         let started = Instant::now();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(100));
+        let cancel = AtomicBool::new(false);
+        let (error, pid) = thread::scope(|scope| {
+            let ready = scope.spawn(|| {
+                // The descendant reports readiness after making SIGINT insufficient.
+                let ready_by = Instant::now() + Duration::from_secs(5);
+                let pid = loop {
+                    if let Some(pid) = fs::read_to_string(&pidfile)
+                        .ok()
+                        .and_then(|value| value.strip_suffix('\n')?.parse::<u32>().ok())
+                    {
+                        break Some(pid);
+                    }
+                    if Instant::now() >= ready_by {
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                };
                 cancel.store(true, Ordering::SeqCst);
+                pid
             });
-            assert!(backend
-                .command_cancellable(&[], &cancel, "Nix realization failed")
-                .unwrap_err()
-                .to_string()
-                .contains("cancelled"));
+            let error = native
+                .command_cancellable(&args, &cancel, "Nix realization failed")
+                .unwrap_err();
+            (error, ready.join().unwrap())
         });
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        let pid = pid.expect("worker did not start a descendant");
         assert!(started.elapsed() < Duration::from_secs(12));
-        let pid = fs::read_to_string(pidfile).unwrap();
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
-            assert!(
-                stat.rsplit_once(") ").unwrap().1.starts_with('Z'),
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => assert!(
+                stat.rsplit_once(") ").unwrap().1.starts_with(['Z', 'X']),
                 "descendant remained live after cancellation"
-            );
+            ),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(error) => panic!("read descendant status: {error}"),
         }
     }
 }
