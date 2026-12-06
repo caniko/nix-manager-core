@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-06
+
+- The Nix worker cancellation test waits for the descendant to start before
+  sending cancellation. No runtime behavior changed.
+- Includes the security fixes listed under 0.4.10, which did not publish to
+  crates.io.
+
 ## [0.4.10] - 2026-12-06
 
 ### Security
@@ -162,7 +169,8 @@
 
 Deployment integration and performance qualification remain consumer-owned gates.
 
-[Unreleased]: https://github.com/caniko/nix-manager-core/compare/0.4.10...HEAD
+[Unreleased]: https://github.com/caniko/nix-manager-core/compare/0.4.11...HEAD
+[0.4.11]: https://github.com/caniko/nix-manager-core/compare/0.4.10...0.4.11
 [0.4.10]: https://github.com/caniko/nix-manager-core/compare/0.4.9...0.4.10
 [0.4.9]: https://github.com/caniko/nix-manager-core/compare/0.4.8...0.4.9
 [0.4.8]: https://github.com/caniko/nix-manager-core/compare/0.4.6...0.4.8
