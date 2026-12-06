@@ -432,43 +432,63 @@ mod tests {
     fn cancellation_drains_the_owned_process_group_before_returning() {
         let root = tempfile::tempdir().unwrap();
         let pidfile = root.path().join("descendant");
-        let mut command = Command::new("/bin/sh");
-        command.args([
+        let timeout = root.path().join("timeout");
+        fs::write(&timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n").unwrap();
+        fs::set_permissions(&timeout, fs::Permissions::from_mode(0o700)).unwrap();
+        let native = Native {
+            nix: "/bin/sh".into(),
+            timeout,
+            timeout_seconds: 2,
+            query_timeout_seconds: 1,
+            system: "x86_64-linux".into(),
+            gc_roots: root.path().into(),
+            substitutes: false,
+        };
+        let args = [
             "-c",
             r#"trap 'exit 0' INT TERM
 /bin/sh -c 'trap "" INT; printf "%s\n" "$$" > "$1"; exec sleep 30' descendant "$1" &
 wait"#,
             "worker",
-        ]);
-        command.arg(&pidfile);
-        let worker = Worker::spawn(&mut command, Stderr::Tail).unwrap();
-        // The descendant reports readiness after making SIGINT insufficient.
-        let ready_by = Instant::now() + Duration::from_secs(5);
-        let pid = loop {
-            if let Some(pid) = fs::read_to_string(&pidfile)
-                .ok()
-                .and_then(|value| value.strip_suffix('\n')?.parse::<u32>().ok())
-            {
-                break pid;
-            }
-            assert!(
-                Instant::now() < ready_by,
-                "worker did not start a descendant"
-            );
-            thread::sleep(Duration::from_millis(10));
-        };
+            pidfile.to_str().unwrap(),
+        ]
+        .map(String::from);
         let started = Instant::now();
-        let cancel = AtomicBool::new(true);
-        let error = worker
-            .finish(Some(&cancel), None, "Nix realization failed")
-            .unwrap_err();
+        let cancel = AtomicBool::new(false);
+        let (error, pid) = thread::scope(|scope| {
+            let ready = scope.spawn(|| {
+                // The descendant reports readiness after making SIGINT insufficient.
+                let ready_by = Instant::now() + Duration::from_secs(5);
+                let pid = loop {
+                    if let Some(pid) = fs::read_to_string(&pidfile)
+                        .ok()
+                        .and_then(|value| value.strip_suffix('\n')?.parse::<u32>().ok())
+                    {
+                        break Some(pid);
+                    }
+                    if Instant::now() >= ready_by {
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                };
+                cancel.store(true, Ordering::SeqCst);
+                pid
+            });
+            let error = native
+                .command_cancellable(&args, &cancel, "Nix realization failed")
+                .unwrap_err();
+            (error, ready.join().unwrap())
+        });
         assert!(error.to_string().contains("cancelled"), "{error:#}");
+        let pid = pid.expect("worker did not start a descendant");
         assert!(started.elapsed() < Duration::from_secs(12));
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-            assert!(
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => assert!(
                 stat.rsplit_once(") ").unwrap().1.starts_with('Z'),
                 "descendant remained live after cancellation"
-            );
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => panic!("read descendant status: {error}"),
         }
     }
 }
