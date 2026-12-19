@@ -2,7 +2,7 @@
   description = "Support library and Nix scaffold for manager-flake Rust projects";
 
   inputs = {
-    harbor-rs.url = "git+https://github.com/caniko/harbor-rs.git?ref=trunk&rev=3017b628b3a0603c2ebf7347a46951e8457ad414";
+    harbor-rs.url = "git+https://github.com/caniko/harbor-rs.git?ref=trunk&rev=d43ae828e6c33744f744b1d84df8e632c6cee4a9";
 
     nixpkgs.follows = "harbor-rs/nixpkgs";
     # The maintained 26.05 branch retains Intel macOS support.

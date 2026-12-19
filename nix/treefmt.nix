@@ -1,4 +1,6 @@
-{rustEdition ? "2021"}: {pkgs, ...}: {
+{
+  rustEdition ? "2021",
+}: {pkgs, ...}: {
   projectRootFile = "flake.nix";
 
   programs.rustfmt = {
